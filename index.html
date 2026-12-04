@@ -369,6 +369,8 @@
     .code-row output { color: var(--brass); font: 700 17px var(--numbers); }
     .join { display: flex; gap: 6px; }
     .join input { flex: 1; text-transform: uppercase; }
+    .turn-settings summary { cursor: pointer; color: var(--soft); font-size: 12px; }
+    .turn-settings input { width: 100%; margin-top: 6px; }
     .dialog ul { padding-left: 18px; color: var(--soft); margin: 8px 0; }
     .dialog li { margin-bottom: 6px; }
     .column-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
@@ -487,6 +489,10 @@
         <input id="joinCode" maxlength="8" placeholder="Código de 8 caracteres" required autocomplete="off">
         <button type="submit" class="green">Unirse</button>
       </form>
+      <details class="turn-settings">
+        <summary>Servidor TURN para redes distintas</summary>
+        <input id="turnServers" type="password" maxlength="12000" placeholder="Pega las credenciales TURN (JSON)" aria-label="Configuración ICE del servidor TURN" autocomplete="off" spellcheck="false">
+      </details>
     </div>
     <div class="column-actions">
       <button id="applySetup" type="button" class="gold">Empezar (10s estrategia)</button>
@@ -1900,6 +1906,7 @@ const Nexus = (() => {
 
   const N = Nexus;
   const $ = id => document.getElementById(id);
+  const escapeText = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const fmt = new Intl.NumberFormat('es', { maximumFractionDigits: 1, useGrouping: false });
   const finalPoints = new Intl.NumberFormat('es', { maximumFractionDigits: 3, useGrouping: false });
   const canvas = $('field'), ctx = canvas.getContext('2d');
@@ -1915,10 +1922,13 @@ const Nexus = (() => {
   let selected = null, aim = null, hover = null, orderScope = 'all', dragCard = null;
   let lastFeed = null, noticeUntil = 0, lastStatus = 'ready', shakeUntil = 0;
   let prevUpgrades = '', prevDock = '', prevCtxKey = '';
-  let peer = null, channel = null, room = '', handshake = 0, broadcastAt = 0;
+  let peer = null, channel = null, room = '', opponent = '';
+  let joined = false, linkReady = false, statePending = false, broadcastAt = 0;
+  let roomTimer = 0, channelTimer = 0, retryTimer = 0;
   const camera = { mode: 'all', center: N.WIDTH / 2, halfCenter: null, width: 1, height: 1, scale: 1, x: 0, y: 0 };
   let terrainKey = '', pointer = null, pendingConfirm = null;
-  const roomPrefix = 'nexus-duel-v13-';
+  const roomPrefix = 'nexus-duel-v14-';
+  const directIceServers = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 
   // Web Audio sutil
   let audioCtx = null;
@@ -1964,22 +1974,29 @@ const Nexus = (() => {
     try { channel.send(msg); return true; } catch { return false; }
   }
 
+  function onlineReady() {
+    return channel?.open && linkReady && channel.peerConnection?.iceConnectionState !== 'disconnected';
+  }
+
   function sync(force = false) {
-    if (role !== 'host' || !channel?.open) return;
+    if (role !== 'host') return;
+    statePending = true;
+    if (!onlineReady()) return;
     const now = performance.now();
     if (!force && now < broadcastAt) return;
+    if (channel.bufferSize || channel.dataChannel?.bufferedAmount > 96 * 1024) return;
     broadcastAt = now + 85;
-    send({ type: 'state', data: engine.state });
+    statePending = !send({ type: 'state', data: engine.state });
   }
 
   function dispatch(action) {
+    if (mode === 'online' && !onlineReady()) {
+      notify(joined ? 'Esperando que vuelva la conexión.' : 'Espera a que se conecte el rival.', true);
+      return false;
+    }
     if (role === 'guest') {
       if (!send({ type: 'action', data: action })) { notify('Conexión cerrada.', true); return false; }
       return true;
-    }
-    if (role === 'host' && action.type === 'ready' && !channel?.open) {
-      notify('Espera a que entre el invitado.', true);
-      return false;
     }
     const err = engine.act(side, action);
     if (err) { notify(err, true); beep(180, .09, 'sawtooth', .04); return false; }
@@ -2581,7 +2598,7 @@ const Nexus = (() => {
       const cost = N.priceForSector(c, r, s.wells, p), ok = N.canExpand(s.players, side, c, r);
       ctxKey = `sec:${c}:${r}:${owner}:${ok}:${p.gold >= cost}:${paused}`;
       if (ctxKey === prevCtxKey) return;
-      const detail = owner ? `Territorio de ${s.players[owner].name}` : ok ? `+${N.SECTOR_POINTS} pts de territorio` : 'Debe colindar con tu territorio.';
+      const detail = owner ? `Territorio de ${escapeText(s.players[owner].name)}` : ok ? `+${N.SECTOR_POINTS} pts de territorio` : 'Debe colindar con tu territorio.';
       html = `<div class="context-head">${assetVisual('mark', 'sector', owner)}<div><h3>Sector 3×3</h3><p class="quiet">${detail}</p></div>
         <button type="button" class="icon-btn" data-action="clear"><svg fill="none" stroke="currentColor" stroke-width="1.8"><use href="#ico-close"/></svg></button></div>
         <div class="context-actions">${!owner ? `<button type="button" class="gold" data-action="buySector" ${!ok || p.gold < cost || paused ? 'disabled' : ''}>Comprar sector · ${money(cost)}</button>` : ''}</div>`;
@@ -2678,7 +2695,7 @@ const Nexus = (() => {
       const p = s.players[w], btn = $(`team${w}`);
       const activeMobs = s.units.filter(u => u.owner === w && u.hp > 0).length;
       const secret = hideRival && w !== side;
-      const txt = `<span class="team-line"><span class="team-name">${p.name} <span class="civ-pill">${N.CIVS[p.civ].name}</span></span><span class="hp mono">${Math.ceil(p.hp)}/${p.maxHp}</span></span>
+      const txt = `<span class="team-line"><span class="team-name">${escapeText(p.name)} <span class="civ-pill">${N.CIVS[p.civ].name}</span></span><span class="hp mono">${Math.ceil(p.hp)}/${p.maxHp}</span></span>
         <span class="hp-track"><i style="width:${percent(p)}%"></i></span>
         <span class="team-meta"><span class="bank">${secret ? '???' : money(p.gold)}</span><span class="score">${secret ? 'Preparando…' : `${activeMobs}/${N.MAX_UNITS_PER_SIDE} mobs · ${fmt.format(N.victoryScore(p))} pts`}</span></span>`;
       if (btn.dataset.r !== txt) { btn.innerHTML = txt; btn.dataset.r = txt; }
@@ -2705,7 +2722,9 @@ const Nexus = (() => {
     bs.dataset.control = b.contested ? 'contested' : String(b.owner);
     bs.textContent = b.contested ? 'Baliza · En disputa' : b.owner ? `Baliza · ${s.players[b.owner].name} +${N.BEACON.income}g` : 'Baliza · Libre';
 
-    $('modeText').textContent = mode === 'online' ? (channel?.open ? 'En línea' : 'Sala en línea') : (mode === 'bot' ? 'Contra bot' : '2 jugadores');
+    $('modeText').textContent = mode === 'online'
+      ? (onlineReady() ? 'En línea' : joined ? 'Reconectando…' : room ? 'Sala en línea' : 'Sin conexión')
+      : (mode === 'bot' ? 'Contra bot' : '2 jugadores');
 
     const startBtn = $('start');
     startBtn.hidden = s.status === 'running' || s.status === 'prep';
@@ -2713,7 +2732,7 @@ const Nexus = (() => {
       startBtn.textContent = 'Resultado'; startBtn.disabled = false;
     } else {
       startBtn.textContent = 'Empezar';
-      startBtn.disabled = mode === 'online' && !channel?.open;
+      startBtn.disabled = mode === 'online' && !onlineReady();
     }
 
     const pauseBtn = $('pause');
@@ -2876,75 +2895,187 @@ const Nexus = (() => {
   }
 
   // --- PEERJS ONLINE ---
-  function closeConnection() {
-    handshake++;
+  function readIceServers() {
+    const raw = $('turnServers').value.trim();
+    if (!raw) return directIceServers;
+    const config = JSON.parse(raw);
+    const servers = config?.urls ? [config] : config?.iceServers ?? config;
+    if (!Array.isArray(servers) || !servers.length || servers.length > 16) throw new Error('Lista ICE inválida.');
+    let hasTurn = false;
+    for (const server of servers) {
+      const urls = Array.isArray(server?.urls) ? server.urls : [server?.urls];
+      if (!urls.length || urls.some(url => typeof url !== 'string' || !/^(stun|stuns|turn|turns):\S+$/i.test(url))) {
+        throw new Error('Dirección ICE inválida.');
+      }
+      if (urls.some(url => /^turns?:/i.test(url))) {
+        if (!server.username || !server.credential || typeof server.username !== 'string' || typeof server.credential !== 'string') {
+          throw new Error('Faltan las credenciales TURN.');
+        }
+        hasTurn = true;
+      }
+    }
+    if (!hasTurn) throw new Error('Falta el servidor TURN.');
+    return [...directIceServers, ...servers.map(({ urls, username, credential }) => ({ urls, username, credential }))];
+  }
+
+  function closeConnection(tellOpponent = false) {
+    const sent = tellOpponent && send({ type: 'leave' });
     const op = peer, oc = channel;
-    peer = null; channel = null; room = '';
-    try { oc?.close(); } catch {}
-    try { op?.destroy(); } catch {}
+    peer = null; channel = null; room = ''; opponent = '';
+    joined = false; linkReady = false; statePending = false; broadcastAt = 0;
+    clearTimeout(roomTimer); clearTimeout(channelTimer); clearTimeout(retryTimer);
+    roomTimer = 0; channelTimer = 0; retryTimer = 0;
+    const dispose = () => { oc?.close(); op?.destroy(); };
+    if (sent) setTimeout(dispose, 350);
+    else dispose();
     $('codeRow').hidden = true; $('leaveRoom').hidden = true;
   }
 
+  function failRoom(message) {
+    closeConnection();
+    netStatus(message, true);
+    notify(message, true, 6500);
+    update();
+  }
+
+  function dialHost(activePeer) {
+    if (activePeer !== peer || !activePeer.open || channel) return;
+    const conn = activePeer.connect(roomPrefix + room, { reliable: true, serialization: 'binary' });
+    if (conn) connectChannel(conn, activePeer);
+  }
+
+  function retryConnection(activePeer) {
+    if (activePeer !== peer || retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = 0;
+      if (activePeer !== peer || activePeer.destroyed) return;
+      if (activePeer.disconnected) activePeer.reconnect();
+      else if (role === 'guest') dialHost(activePeer);
+    }, 1600);
+  }
+
+  function dropChannel(conn) {
+    if (conn !== channel) return;
+    channel = null; linkReady = false;
+    clearTimeout(channelTimer); channelTimer = 0;
+    conn.close();
+    if (joined) {
+      const message = 'Se perdió la conexión. Reconectando…';
+      netStatus(message, true);
+      notify(message, true, 5000);
+      if (!roomTimer) roomTimer = setTimeout(() => failRoom('No se pudo recuperar la conexión. Si están en redes distintas, verifica el servidor TURN.'), 40000);
+    } else if (role === 'host') {
+      netStatus('Comparte el código con tu rival.');
+    }
+    if (role === 'guest') retryConnection(peer);
+    update();
+  }
+
+  function matchConnected() {
+    if (joined) notify('Conexión recuperada.');
+    joined = true; linkReady = true;
+    clearTimeout(roomTimer); clearTimeout(channelTimer);
+    roomTimer = 0; channelTimer = 0;
+    lastTick = performance.now(); carry = 0;
+    netStatus(`Conectado · Sala ${room}`);
+    if ($('setupDialog').open) $('setupDialog').close();
+  }
+
   function connectChannel(conn, activePeer) {
-    if (activePeer !== peer || (channel && channel !== conn)) { conn.close(); return; }
+    if (activePeer !== peer || (opponent && conn.peer !== opponent)) { conn.close(); return; }
+    if (channel && channel !== conn) {
+      if (onlineReady() || !joined) { conn.close(); return; }
+      dropChannel(channel);
+    }
     channel = conn;
+    channelTimer = setTimeout(() => dropChannel(conn), 18000);
     conn.on('open', () => {
       if (conn !== channel) return;
-      netStatus(`Conectado · Sala ${room}`);
-      $('leaveRoom').hidden = false;
       if (role === 'guest') {
         send({ type: 'hello', name: $('name2Input').value.trim() || 'Invitado', civ: setupCivs[2] });
       }
-      if ($('setupDialog').open) $('setupDialog').close();
-      sync(true); update();
     });
     conn.on('data', msg => {
-      if (conn !== channel || !msg) return;
-      if (role === 'host' && msg.type === 'hello') {
-        engine.state.players[2].name = String(msg.name || 'Ámbar').slice(0, 14);
-        if (N.CIVS[msg.civ]) engine.act(2, { type: 'setCiv', civ: msg.civ });
-        engine.act(1, { type: 'ready' });
-        engine.act(2, { type: 'ready' });
-        lastTick = performance.now(); carry = 0;
+      if (conn !== channel || !msg || typeof msg !== 'object') return;
+      if (msg.type === 'leave' && joined) {
+        failRoom('Tu rival salió de la sala.');
+      } else if (role === 'host' && msg.type === 'hello' && !linkReady) {
+        if (!joined) {
+          opponent = conn.peer;
+          engine.state.players[2].name = typeof msg.name === 'string' ? msg.name.trim().slice(0, 14) || 'Ámbar' : 'Ámbar';
+          if (Object.hasOwn(N.CIVS, msg.civ)) engine.act(2, { type: 'setCiv', civ: msg.civ });
+          engine.act(1, { type: 'ready' });
+          engine.act(2, { type: 'ready' });
+        }
+        matchConnected();
         sync(true); update();
-      } else if (role === 'host' && msg.type === 'action') {
+      } else if (role === 'host' && linkReady && msg.type === 'action' && typeof msg.data?.type === 'string') {
         const err = engine.act(2, msg.data);
         if (err) send({ type: 'feedback', message: err });
         sync(true); update();
       } else if (role === 'guest' && msg.type === 'state' && msg.data?.players?.[2]) {
-        remoteState = msg.data; update();
-      } else if (role === 'guest' && msg.type === 'feedback') {
+        remoteState = msg.data;
+        if (!linkReady) matchConnected();
+        update();
+      } else if (role === 'guest' && msg.type === 'feedback' && typeof msg.message === 'string') {
         notify(msg.message, true);
       }
     });
-    conn.on('close', () => { if (conn === channel) { closeConnection(); notify('Conexión cerrada.', true); update(); } });
+    conn.on('close', () => dropChannel(conn));
+    conn.on('error', error => {
+      if (error.type === 'negotiation-failed' || error.type === 'connection-closed') dropChannel(conn);
+    });
   }
 
   function beginOnline(nextRole, code = '') {
     if (typeof Peer !== 'function') { netStatus('PeerJS no cargó. Usa modo Bot o Local.', true); return; }
-    closeConnection();
+    let iceServers;
+    try { iceServers = readIceServers(); }
+    catch { netStatus('Pega un JSON válido con servidor, usuario y clave TURN.', true); return; }
+    closeConnection(true);
     speed = 1;
-    resetGame('online', nextRole, false);
-    room = code || Number(crypto.getRandomValues(new Uint32Array(1))[0]).toString(16).padStart(8, '0').toUpperCase();
-    const gen = handshake;
     try {
-      const ap = nextRole === 'host' ? new Peer(roomPrefix + room) : new Peer();
-      peer = ap;
+      room = code || crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, '0').toUpperCase();
+      resetGame('online', nextRole, false);
+      const options = { config: { iceServers, sdpSemantics: 'unified-plan' } };
+      const activePeer = nextRole === 'host' ? new Peer(roomPrefix + room, options) : new Peer(options);
+      peer = activePeer;
       $('leaveRoom').hidden = false;
       netStatus(nextRole === 'host' ? 'Creando sala…' : 'Conectando…');
-      ap.on('open', () => {
-        if (ap !== peer) return;
+      roomTimer = setTimeout(() => failRoom(nextRole === 'host'
+        ? 'No se pudo crear la sala en PeerJS.'
+        : 'No se estableció la partida. Verifica el código y el servidor TURN si están en redes distintas.'), 28000);
+      activePeer.on('open', () => {
+        if (activePeer !== peer) return;
         if (nextRole === 'host') {
           $('roomCode').textContent = room; $('codeRow').hidden = false;
-          netStatus('Comparte el código con tu rival.');
+          if (!joined) {
+            clearTimeout(roomTimer); roomTimer = 0;
+            netStatus('Comparte el código con tu rival.');
+          }
         } else {
-          connectChannel(ap.connect(roomPrefix + room, { reliable: true, serialization: 'json' }), ap);
+          dialHost(activePeer);
         }
       });
-      ap.on('connection', c => { if (nextRole === 'host') connectChannel(c, ap); else c.close(); });
-      ap.on('error', () => { if (ap === peer) { closeConnection(); netStatus('No se pudo conectar.', true); } });
-      setTimeout(() => { if (gen === handshake && !channel?.open && nextRole === 'guest') { closeConnection(); netStatus('Tiempo agotado.', true); } }, 15000);
-    } catch { closeConnection(); netStatus('Error iniciando red.', true); }
+      activePeer.on('connection', conn => {
+        if (nextRole === 'host') connectChannel(conn, activePeer);
+        else conn.close();
+      });
+      activePeer.on('disconnected', () => retryConnection(activePeer));
+      activePeer.on('error', error => {
+        if (activePeer !== peer || onlineReady() || error.type === 'network' || error.type === 'disconnected') return;
+        if (error.type === 'peer-unavailable') {
+          if (joined) {
+            if (channel) dropChannel(channel);
+            else retryConnection(activePeer);
+          } else {
+            failRoom('No se encontró la sala. Verifica el código y que ambos cargaron la misma versión.');
+          }
+        } else if (['invalid-id', 'unavailable-id', 'browser-incompatible', 'ssl-unavailable'].includes(error.type)) {
+          failRoom('No se pudo abrir la sala en PeerJS. Intenta crear otra sala.');
+        }
+      });
+    } catch { failRoom('Error al iniciar PeerJS. Verifica la configuración TURN.'); }
   }
 
   // --- EVENTOS ---
@@ -3024,7 +3155,7 @@ const Nexus = (() => {
   });
   $('applySetup').addEventListener('click', () => {
     askConfirm('¿Terminar el duelo actual y empezar con esta configuración?', () => {
-      closeConnection();
+      closeConnection(true);
       resetGame(setupMode, 'local', true);
       $('setupDialog').close();
       notify('¡10 s de estrategia! Coloca recolectores, casas y defensas.');
@@ -3042,7 +3173,11 @@ const Nexus = (() => {
     ta.select(); document.execCommand('copy'); ta.remove();
     netStatus('Código copiado.');
   });
-  $('leaveRoom').addEventListener('click', () => { closeConnection(); resetGame('bot', 'local', false); });
+  $('leaveRoom').addEventListener('click', () => {
+    closeConnection(true);
+    netStatus('Saliste de la sala.');
+    resetGame('bot', 'local', false);
+  });
   $('restart').addEventListener('click', () => { if (role !== 'guest') { resetGame(mode, role, true); sync(true); } });
   $('confirmCancel').addEventListener('click', () => { pendingConfirm = null; $('confirmDialog').close(); });
   $('confirmOk').addEventListener('click', () => { const fn = pendingConfirm; pendingConfirm = null; $('confirmDialog').close(); if (fn) fn(); });
@@ -3072,7 +3207,7 @@ const Nexus = (() => {
     const now = performance.now();
     const dt = Math.max(0, (now - lastTick) / 1000) * (mode === 'online' ? 1 : speed);
     lastTick = now;
-    const connected = role !== 'host' || channel?.open;
+    const connected = role !== 'host' || onlineReady();
     const active = engine.state.status === 'running' || engine.state.status === 'prep';
     if (role !== 'guest' && connected && active && !engine.state.paused) {
       carry += dt;
@@ -3082,7 +3217,10 @@ const Nexus = (() => {
         carry -= 1 / 30;
       }
       sync(engine.state.status === 'over');
-    } else carry = 0;
+    } else {
+      carry = 0;
+      if (statePending) sync();
+    }
     if (now - lastUi >= 110) { lastUi = now; update(); }
   }
 
